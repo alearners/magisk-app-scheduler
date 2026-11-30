@@ -196,7 +196,8 @@ public class TaskRunner {
      * 「自动旋转屏幕」开关，所以只作为兼容性兜底，不是默认方式。
      */
     private static boolean launchByMonkey(String pkg, StringBuilder log) {
-        Result monkey = su("monkey -p " + pkg + " --user " + currentUserId()
+        // monkey 没有 --user 选项：带上会直接打印用法并退出（真机上表现为永远走兜底）
+        Result monkey = su("monkey -p " + pkg
                 + " -c android.intent.category.LAUNCHER 1");
         // monkey 找不到 Activity 时也可能退出码为 0，只看输出里的「Events injected」才算真启动
         if (!monkey.timeout && monkey.code == 0 && monkey.out.contains("Events injected")) {
