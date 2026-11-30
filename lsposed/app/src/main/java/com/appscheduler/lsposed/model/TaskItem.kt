@@ -37,7 +37,7 @@ data class TaskItem(
         LAUNCH_WAIT -> "等待界面就绪后打开"
         LAUNCH_MONKEY -> "模拟点击打开"
         LAUNCH_DESKTOP -> "返回桌面后打开"
-        else -> "直接打开"
+        else -> "指定组件直接打开"
     }
 
     /** 供界面与日志使用的简短标题 */

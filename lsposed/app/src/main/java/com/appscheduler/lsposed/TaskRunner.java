@@ -44,6 +44,10 @@ public class TaskRunner {
 
     /** 单条 su 命令的超时秒数 */
     private static final int SU_TIMEOUT_SEC = 20;
+    /** 等待式启动（am start -W）单独放宽，冷启动慢的应用 20 秒不够 */
+    private static final int SU_TIMEOUT_WAIT_SEC = 40;
+    /** 强制停止后留给系统回收进程的时间 */
+    private static final long FORCE_STOP_SETTLE_MS = 400;
 
     private static final String CHANNEL_ID = "scheduler";
     /** 通知投递专用线程：任何一次 binder 卡顿都不允许阻塞执行链 */
@@ -99,9 +103,21 @@ public class TaskRunner {
                                 StringBuilder log) {
         boolean allOk = true;
         for (String pkg : runnable) {
+            if (!isValidPackage(pkg)) {
+                log.append("包名不合法，已跳过：").append(pkg).append('\n');
+                allOk = false;
+                continue;
+            }
             if (forceColdStart) {
-                su("am force-stop " + pkg);
-                log.append("先停止 ").append(pkg).append("，再重新启动\n");
+                Result stop = su("am force-stop --user " + currentUserId() + " " + pkg);
+                if (stop.timeout || stop.code != 0) {
+                    log.append("强制停止失败（仍尝试启动）：").append(stop.out.trim()).append('\n');
+                    allOk = false;
+                } else {
+                    log.append("先停止 ").append(pkg).append("，再重新启动\n");
+                }
+                // 给系统一点回收时间，避免 am start 抢在进程真正退出前下发
+                sleep(FORCE_STOP_SETTLE_MS);
             } else {
                 log.append("未停止 ").append(pkg).append("，直接切换至前台\n");
             }
@@ -116,28 +132,44 @@ public class TaskRunner {
 
     /** 按计划选择的启动方式拉起单个应用 */
     private static boolean launchOne(String pkg, String launchMode, StringBuilder log) {
-        String mode = launchMode == null ? TaskItem.LAUNCH_COMPONENT : launchMode;
+        String mode = normalizeMode(launchMode);
         if (TaskItem.LAUNCH_MONKEY.equals(mode)) {
             return launchByMonkey(pkg, log);
         }
-        if (TaskItem.LAUNCH_DESKTOP.equals(mode)) {
-            su("input keyevent 3");
-            sleep(500);
-        }
         String resolved = resolveLauncherActivity(pkg);
         if (resolved == null) {
-            log.append("未找到该应用的启动入口：").append(pkg).append("（请改用「模拟点击」后重试）\n");
+            // 不做「自动改用模拟点击」：monkey 会注入触摸/导航事件，在 HyperOS 上会打开
+            // 系统「自动旋转屏幕」，副作用比一次启动失败更大，交回用户手动决定。
+            log.append("无法解析启动 Activity：").append(pkg)
+                    .append("（如确需启动，可临时改用「模拟点击」，注意其副作用）\n");
             return false;
         }
+        if (TaskItem.LAUNCH_DESKTOP.equals(mode)) {
+            // keyevent 3 不会点亮屏幕，息屏/锁屏下等于空操作，先唤醒再回桌面
+            su("input keyevent 224");
+            sleep(300);
+            su("input keyevent 3");
+            sleep(800);
+            if (!isLauncherForeground()) {
+                log.append("返回桌面未确认，仍继续启动 ").append(pkg).append('\n');
+            } else {
+                log.append("已返回桌面\n");
+            }
+        }
         if (TaskItem.LAUNCH_WAIT.equals(mode)) {
-            Result start = su("am start -W -n " + resolved);
-            boolean ok = start.code == 0;
+            Result start = su("am start -W --user " + currentUserId() + " -n " + resolved, SU_TIMEOUT_WAIT_SEC);
+            if (start.timeout) {
+                log.append("等待界面显示超时（界面可能已出现）：").append(resolved).append('\n');
+                return false;
+            }
+            // am start -W 在 Status: timeout / Warning 时退出码仍可能是 0，必须看输出才靠谱
+            boolean ok = start.code == 0 && start.out.contains("Status: ok");
             log.append(ok ? ("已等待界面显示并打开 " + resolved + "\n")
-                    : ("启动失败，命令返回错误：" + resolved + "\n"));
+                    : ("启动失败，命令返回错误：" + start.out.trim() + "\n"));
             return ok;
         }
-        Result start = su("am start -n " + resolved);
-        boolean ok = start.code == 0;
+        Result start = su("am start --user " + currentUserId() + " -n " + resolved);
+        boolean ok = start.code == 0 && !looksLikeFailure(start.out);
         if (TaskItem.LAUNCH_DESKTOP.equals(mode)) {
             log.append(ok ? ("已返回桌面并打开 " + resolved + "\n")
                     : ("启动失败，命令返回错误：" + resolved + "\n"));
@@ -151,25 +183,74 @@ public class TaskRunner {
     /**
      * 模拟点击启动：monkey 拉起 Launcher Activity，失败再按 resolved 组件启动。
      * monkey 会顺带注入触摸/导航事件，个别 ROM（实测 HyperOS）会因此打开系统的
-     * 「自动旋转屏幕」开关，所以这是可选项，不是默认。
+     * 「自动旋转屏幕」开关，所以只作为兼容性兜底，不是默认方式。
      */
     private static boolean launchByMonkey(String pkg, StringBuilder log) {
-        Result monkey = su("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1");
-        if (monkey.code == 0) {
+        Result monkey = su("monkey -p " + pkg + " --user " + currentUserId()
+                + " -c android.intent.category.LAUNCHER 1");
+        // monkey 找不到 Activity 时也可能退出码为 0，只看输出里的「Events injected」才算真启动
+        if (!monkey.timeout && monkey.code == 0 && monkey.out.contains("Events injected")) {
             log.append("已通过模拟点击打开 ").append(pkg)
                     .append("（部分机型会同时开启系统「自动旋转屏幕」）\n");
             return true;
         }
         String resolved = resolveLauncherActivity(pkg);
         if (resolved != null) {
-            Result start = su("am start -n " + resolved);
-            boolean ok = start.code == 0;
+            Result start = su("am start --user " + currentUserId() + " -n " + resolved);
+            boolean ok = start.code == 0 && !looksLikeFailure(start.out);
             log.append(ok ? ("模拟点击未成功，已改用直接打开 " + resolved + "\n")
                     : ("启动失败，命令返回错误：" + resolved + "\n"));
             return ok;
         }
-        log.append("未找到该应用的启动入口：").append(pkg).append('\n');
+        log.append("无法解析启动 Activity：").append(pkg).append('\n');
         return false;
+    }
+
+    private static String normalizeMode(String launchMode) {
+        if (launchMode == null) return TaskItem.LAUNCH_COMPONENT;
+        switch (launchMode) {
+            case TaskItem.LAUNCH_WAIT:
+            case TaskItem.LAUNCH_MONKEY:
+            case TaskItem.LAUNCH_DESKTOP:
+            case TaskItem.LAUNCH_COMPONENT:
+                return launchMode;
+            default:
+                return TaskItem.LAUNCH_COMPONENT;
+        }
+    }
+
+    private static boolean looksLikeFailure(String output) {
+        if (output == null) return true;
+        String t = output.toLowerCase(Locale.ROOT);
+        return t.contains("error:") || t.contains("exception") || t.contains("activity not started")
+                || t.contains("unable to resolve");
+    }
+
+    /** 包名白名单：只允许系统包名的合法字符，避免拼进 shell 时被注入 */
+    private static boolean isValidPackage(String pkg) {
+        return pkg != null && pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*");
+    }
+
+    /** 当前用户（工作资料/分身会各自不同），am/monkey 都按它指定 --user */
+    private static int currentUserId() {
+        return android.os.Process.myUserHandle().hashCode();
+    }
+
+    private static boolean isLauncherForeground() {
+        String fg = foregroundPackage();
+        if (fg.isEmpty()) return false;
+        Result r = su("cmd package resolve-activity --brief --user " + currentUserId()
+                + " -a android.intent.action.MAIN -c android.intent.category.HOME");
+        if (!r.timeout && r.code == 0) {
+            for (String line : r.out.split("\n")) {
+                String l = line.trim();
+                if (l.contains("/") && l.startsWith(fg)) {
+                    return true;
+                }
+            }
+        }
+        // 解析不出桌面组件时退回宽松判断：常见桌面包名后缀
+        return fg.contains("launcher") || fg.contains("home");
     }
 
     /**
@@ -276,6 +357,10 @@ public class TaskRunner {
      * 执行一条 su 命令。读流放在独立线程，主线程只看超时，因此命令卡住不会把调用方永久阻塞。
      */
     public static Result su(String command) {
+        return su(command, SU_TIMEOUT_SEC);
+    }
+
+    public static Result su(String command, int timeoutSec) {
         final Result r = new Result();
         Process process = null;
         final StringBuilder sb = new StringBuilder();
@@ -300,7 +385,7 @@ public class TaskRunner {
             reader.setDaemon(true);
             reader.start();
 
-            if (!process.waitFor(SU_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            if (!process.waitFor(timeoutSec, TimeUnit.SECONDS)) {
                 r.timeout = true;
                 r.code = -2;
                 r.out = sb.toString();
@@ -359,11 +444,17 @@ public class TaskRunner {
     }
 
     private static String resolveLauncherActivity(String pkg) {
-        Result r = su("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER " + pkg);
+        if (!isValidPackage(pkg)) return null;
+        // -a MAIN 不能省：只给 category 时部分 ROM/AOSP 解析不到入口；--user 保证多用户下解析到同一用户
+        Result r = su("cmd package resolve-activity --brief --user " + currentUserId()
+                + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " + pkg);
+        if (r.timeout || r.code != 0 || r.out.isEmpty()) {
+            return null;
+        }
         String[] lines = r.out.split("\n");
         for (int i = lines.length - 1; i >= 0; i--) {
             String line = lines[i].trim();
-            if (line.contains("/")) {
+            if (line.startsWith(pkg + "/") && !line.contains(" ")) {
                 return line;
             }
         }

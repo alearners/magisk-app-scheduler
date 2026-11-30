@@ -296,13 +296,16 @@ fun TaskEditScreen(
 @Composable
 fun LaunchModeSection(task: TaskItem, onChange: (TaskItem) -> Unit) {
     SectionCard("启动方式") {
-        Text("请选择一种启动方式", style = MaterialTheme.typography.bodySmall)
+        Text(
+            "默认用「指定组件」直接打开：不注入触摸事件，也不会改动系统设置；其余方式仅在个别应用启动不了时再试",
+            style = MaterialTheme.typography.bodySmall
+        )
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            ChoiceChip("直接打开", task.launchMode == TaskItem.LAUNCH_COMPONENT) {
+            ChoiceChip("指定组件（推荐）", task.launchMode == TaskItem.LAUNCH_COMPONENT) {
                 onChange(task.copy(launchMode = TaskItem.LAUNCH_COMPONENT))
             }
             ChoiceChip("等待界面", task.launchMode == TaskItem.LAUNCH_WAIT) {
@@ -343,14 +346,14 @@ internal fun launchModeDetail(mode: String): String = when (mode) {
             "需要指出的是：启动较慢的应用将延长等待；长期停留在开屏页的应用会等待至超时，本次计为失败。"
 
     TaskItem.LAUNCH_MONKEY ->
-        "调用系统 monkey 模拟桌面点击，兼容性最好。\n" +
+        "调用系统 monkey 模拟桌面点击，兼容性最好，但副作用明显，非必要不推荐。\n" +
             "需要指出的是：该方式会注入触摸与导航事件。经实测，在澎湃、MIUI 上会开启系统「自动旋转屏幕」，亦可能误触界面中的其他控件。"
 
     TaskItem.LAUNCH_DESKTOP ->
-        "先返回桌面，再启动应用，等同从桌面图标点开。\n" +
+        "先唤醒屏幕、回到桌面，再启动应用，等同从桌面图标点开。\n" +
             "需要指出的是：该方式会打断当前操作，屏幕出现一次闪烁；仅当个别应用必须在桌面环境下才能启动时，方宜选用。"
 
     else ->
-        "直接打开应用的第一个界面，最为稳妥，不点击屏幕，也不改动系统设置。\n" +
-            "需要指出的是：个别应用无法解析该界面时将启动失败，日志会记录「未找到该应用的入口」，此时可改用「模拟点击」。"
+        "用 am start -n 直接打开应用的启动组件，最为稳妥，不注入触摸事件，也不会改动系统设置。\n" +
+            "需要指出的是：个别应用解析不到启动组件时会失败，日志记录「无法解析启动 Activity」；此时可临时改用「模拟点击」，注意其副作用。"
 }
