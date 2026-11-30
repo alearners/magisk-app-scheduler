@@ -11,8 +11,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -179,24 +180,53 @@ fun LogScreen(
                     .clip(RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
             ) {
-                SelectionContainer {
+                val placeholder = text.ifBlank {
+                    when {
+                        dates.isEmpty() -> "（暂无记录。可先手动执行一次计划）"
+                        level != null -> "（当日无「${level.label}」级别记录）"
+                        else -> "（当日暂无记录）"
+                    }
+                }
+                // 按行懒加载：只有可见的几十行会被测量、布局，避免把整段日志排成一个巨型段落
+                val lines = remember(text) {
+                    if (text.isBlank()) {
+                        emptyList()
+                    } else {
+                        val all = text.split('\n')
+                        if (all.size <= MAX_RENDER_LINES) {
+                            all
+                        } else {
+                            listOf("...(共 ${all.size} 行，仅显示最后 $MAX_RENDER_LINES 行)") +
+                                all.subList(all.size - MAX_RENDER_LINES, all.size)
+                        }
+                    }
+                }
+                if (lines.isEmpty()) {
                     Text(
-                        text = text.ifBlank {
-                            when {
-                                dates.isEmpty() -> "（暂无记录。可先手动执行一次计划）"
-                                level != null -> "（当日无「${level.label}」级别记录）"
-                                else -> "（当日暂无记录）"
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(10.dp),
+                        text = placeholder,
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        lineHeight = 17.sp,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                } else {
+                    SelectionContainer {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize().padding(10.dp),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 8.dp)
+                        ) {
+                            items(lines) { line ->
+                                Text(
+                                    text = line,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 17.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -277,6 +307,9 @@ private fun LogLimitDialog(
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
+
+/** 界面一次最多渲染的行数：超出后只显示尾部，内存与布局开销不随文件增长 */
+private const val MAX_RENDER_LINES = 2000
 
 private fun lineCount(text: String): Int =
     if (text.isBlank()) 0 else text.count { it == '\n' }

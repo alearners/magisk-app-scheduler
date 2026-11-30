@@ -48,6 +48,8 @@ public class LogStore {
     private static final String DATE_PATTERN = "yyyy-MM-dd";
     private static final int KEEP_DAYS = 30;
     private static final String TRUNCATED_MARK = "...(更早的日志已按单日大小上限清理)\n";
+    /** 界面一次最多读进内存的日志字节数：尾部截取，避免单日 1 MB 全量常驻 */
+    private static final int READ_TAIL_BYTES = 256 * 1024;
 
     // ---------------- 写入 ----------------
 
@@ -163,21 +165,40 @@ public class LogStore {
 
     /** 读某一天；level 为 null 表示全部级别 */
     public static String readDate(Context context, String date, Level level) {
+        return readDate(context, date, level, READ_TAIL_BYTES);
+    }
+
+    /**
+     * 读某一天，只取文件尾部 maxBytes（0 表示不限）。
+     * <p>
+     * 日志页把文本整段交给 Compose 时，全量 1 MB 会同时占住字符串、切行数组和整段文本布局，
+     * 低端机上轻松几十 MB；这里只留尾部，界面再按行懒加载，内存占用与文件上限脱钩。
+     */
+    public static String readDate(Context context, String date, Level level, int maxBytes) {
         File f = fileForDate(context.getFilesDir(), date);
         if (!f.exists()) {
             return "";
         }
+        boolean tailOnly = maxBytes > 0 && f.length() > maxBytes;
+        String raw = tailOnly ? readTail(f, maxBytes) : readFile(f);
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(raw.length() + 32);
+        if (tailOnly) {
+            out.append("...(仅显示最近 ").append(maxBytes / 1024).append(" KB，更早内容请导出日志查看)\n");
+        }
         if (level == null) {
-            return readFile(f);
+            out.append(raw);
+            return out.toString();
         }
         String tag = "[" + level.label + "]";
-        StringBuilder sb = new StringBuilder();
-        for (String line : readFile(f).split("\n")) {
+        for (String line : raw.split("\n")) {
             if (line.contains(tag)) {
-                sb.append(line).append('\n');
+                out.append(line).append('\n');
             }
         }
-        return sb.toString();
+        return out.toString();
     }
 
     /** 全部日期的日志，按日期从旧到新拼接 */
@@ -234,6 +255,37 @@ public class LogStore {
 
     public static String today() {
         return new SimpleDateFormat(DATE_PATTERN, Locale.CHINA).format(new Date());
+    }
+
+    /** 从文件尾部读 maxBytes，丢掉第一行残片，保证返回内容从完整行开始 */
+    private static String readTail(File f, int maxBytes) {
+        try {
+            long length = f.length();
+            long start = Math.max(0L, length - maxBytes);
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                raf.seek(start);
+                byte[] buf = new byte[(int) (length - start)];
+                int read = 0;
+                while (read < buf.length) {
+                    int n = raf.read(buf, read, buf.length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                String text = new String(buf, 0, read, java.nio.charset.StandardCharsets.UTF_8);
+                if (start > 0L) {
+                    int nl = text.indexOf('\n');
+                    if (nl >= 0) {
+                        text = text.substring(nl + 1);
+                    }
+                }
+                return text;
+            } finally {
+                raf.close();
+            }
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static File fileForDate(File dir, String date) {

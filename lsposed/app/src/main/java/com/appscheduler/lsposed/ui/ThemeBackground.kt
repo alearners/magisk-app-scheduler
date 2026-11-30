@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -91,6 +93,13 @@ fun AppThemeBackground(
         }
     }
 
+    // 离开界面或换图时立刻释放解码出来的位图，别等 GC 慢慢猜
+    DisposableEffect(bitmap) {
+        onDispose {
+            runCatching { bitmap?.asAndroidBitmap()?.recycle() }
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -142,6 +151,9 @@ fun AppThemeBackground(
     }
 }
 
+/** 背景图解码后的最长边上限：手机屏幕 1080 级足够，再大只是白占内存 */
+private const val MAX_BACKGROUND_EDGE = 1080
+
 private fun decodeBackground(context: Context, uri: String): ImageBitmap? {
     return try {
         val parsed = Uri.parse(uri)
@@ -149,13 +161,28 @@ private fun decodeBackground(context: Context, uri: String): ImageBitmap? {
             val source = ImageDecoder.createSource(context.contentResolver, parsed)
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                // 低内存策略：先按目标尺寸解码，oOM 时优先降采样而不是直接抛异常
+                decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM)
                 val longest = maxOf(info.size.width, info.size.height)
-                if (longest > 1600) {
-                    val scale = 1600f / longest
+                if (longest > MAX_BACKGROUND_EDGE) {
+                    val scale = MAX_BACKGROUND_EDGE.toFloat() / longest
                     decoder.setTargetSize(
                         (info.size.width * scale).toInt().coerceAtLeast(1),
                         (info.size.height * scale).toInt().coerceAtLeast(1)
                     )
+                }
+            }.let { bmp ->
+                // 背景不需要透明度：转成 RGB_565，常驻内存直接减半
+                if (bmp.config == android.graphics.Bitmap.Config.RGB_565) {
+                    bmp
+                } else {
+                    val converted = bmp.copy(android.graphics.Bitmap.Config.RGB_565, false)
+                    if (converted != null) {
+                        bmp.recycle()
+                        converted
+                    } else {
+                        bmp
+                    }
                 }
             }.asImageBitmap()
         } else {
@@ -165,10 +192,13 @@ private fun decodeBackground(context: Context, uri: String): ImageBitmap? {
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) {
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_BACKGROUND_EDGE) {
                 sample *= 2
             }
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
             context.contentResolver.openInputStream(parsed)?.use {
                 BitmapFactory.decodeStream(it, null, options)?.asImageBitmap()
             }

@@ -53,6 +53,16 @@ public class TaskRunner {
     /** 通知投递专用线程：任何一次 binder 卡顿都不允许阻塞执行链 */
     private static final java.util.concurrent.ExecutorService NOTIFY_POOL =
             java.util.concurrent.Executors.newSingleThreadExecutor();
+    /**
+     * 读 su 输出的线程池：一条命令一个读线程太浪费（每次都要新建 1 MB 栈的线程），
+     * 统一用一个小池顺序读，命令高峰时也只多一两个线程。
+     */
+    private static final java.util.concurrent.ExecutorService SU_READER_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "su-reader");
+                t.setDaemon(true);
+                return t;
+            });
     private static volatile boolean channelReady = false;
 
     private static final int SLIDE_START_PERCENT = 80;
@@ -364,41 +374,45 @@ public class TaskRunner {
         final Result r = new Result();
         Process process = null;
         final StringBuilder sb = new StringBuilder();
-        Thread reader = null;
         try {
             process = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
             final Process p = process;
-            reader = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try (BufferedReader br = new BufferedReader(
-                            new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null) {
+            java.util.concurrent.Future<?> reading = SU_READER_POOL.submit(() -> {
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        synchronized (sb) {
                             sb.append(line).append('\n');
                         }
-                    } catch (Throwable ignored) {
-                        // 进程被杀时读流会抛异常，输出已拿到的部分即可
                     }
+                } catch (Throwable ignored) {
+                    // 进程被杀时读流会抛异常，输出已拿到的部分即可
                 }
-            }, "su-reader");
-            reader.setDaemon(true);
-            reader.start();
+            });
 
             if (!process.waitFor(timeoutSec, TimeUnit.SECONDS)) {
                 r.timeout = true;
                 r.code = -2;
-                r.out = sb.toString();
+                synchronized (sb) {
+                    r.out = sb.toString();
+                }
                 return r;
             }
-            reader.join(1500);
+            try {
+                reading.get(1500, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                // 读线程没来得及收尾，用已经读到的部分
+            }
             r.code = process.exitValue();
-            r.out = sb.toString();
+            synchronized (sb) {
+                r.out = sb.toString();
+            }
         } catch (Exception e) {
             r.code = -1;
             r.out = "执行失败: " + e;
         } finally {
-            if (process != null && reader != null && reader.isAlive()) {
+            if (process != null && process.isAlive()) {
                 try {
                     process.destroyForcibly();
                 } catch (Throwable ignored) {
