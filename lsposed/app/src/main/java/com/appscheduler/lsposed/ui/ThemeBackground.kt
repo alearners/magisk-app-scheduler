@@ -14,14 +14,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -90,13 +88,6 @@ fun AppThemeBackground(
             }
         } else {
             null
-        }
-    }
-
-    // 离开界面或换图时立刻释放解码出来的位图，别等 GC 慢慢猜
-    DisposableEffect(bitmap) {
-        onDispose {
-            runCatching { bitmap?.asAndroidBitmap()?.recycle() }
         }
     }
 
